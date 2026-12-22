@@ -1,0 +1,17 @@
+# build output
+build/
+*.nro
+*.elf
+*.nacp
+*.map
+
+# editor / OS cruft
+.DS_Store
+*.swp
+
+# app runtime files (not source)
+last-response.txt
+
+# unused third-party prebuilt cores / headers (not part of romM2NX)
+lib/
+include/libretro.h
