@@ -65,7 +65,7 @@ Your settings are saved to `sdmc:/switch/romm/config.ini` and persist across upd
 
 ## Updating
 
-- **In-app:** *Settings → Check for updates*. romM2NX checks this repo's latest release, and if a newer `.nro` is attached it downloads and swaps itself in place; restart the app to run the new version.
+- **In-app:** *Settings → Check for updates*. romM2NX checks this repo's latest release; if a newer `.nro` is attached it downloads it with a progress window and then prompts you to restart straight into the new version — no manual file copying.
 - **Manual:** download `romM2NX.nro` from the [latest release](../../releases/latest) and overwrite the one on your SD card.
 
 ## Build it yourself

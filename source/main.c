@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.0"
+#define ROMM_VER "1.01"
 #define DIM_R 0.55f
 #define DIM_G 0.58f
 #define DIM_B 0.66f
@@ -115,7 +115,9 @@ static int   g_launch = 0;                                  // set when a game s
 static char  g_self_nro[512] = "";    // path this .nro was launched from (argv[0]); the self-update target
 static char  g_upd_tag[32]   = "";    // newest release tag (e.g. v1.1)
 static char  g_upd_url[512]  = "";    // download URL of that release's .nro asset
-static int   g_upd_state     = 0;     // 0 idle, 1 up-to-date, 2 available, 3 error, 4 installing, 5 done-restart
+static char  g_upd_tmp[600]  = "";    // temp path the new .nro downloads to, before the swap
+static double g_upd_now=0, g_upd_total=0;   // bytes for the download progress window
+static int   g_upd_state     = 0;     // 0 idle, 1 up-to-date, 2 available, 3 error, 4 downloading, 5 done, 6 downloaded-ready-to-restart
 enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST };       // Settings sub-screens (SUB_EMU = emulator list, SUB_CUST = one custom emulator)
 static int   g_subscreen = SUB_MAIN;
 // Touchscreen. A quick press+release (no drag) is a tap; a drag scrolls. Last-frame
@@ -1147,8 +1149,10 @@ enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, NPSET }; // custom-emulato
 static float settings_row(int i,int sel,float y,float rh,const char*label,const char*val){
     float ry=y+i*rh;
     if(i==sel) rect(30,ry,g_w-60,rh-8,g_acc[0],g_acc[1],g_acc[2],0.85f);
-    text(&g_font,50,ry+22,label,g_w-100,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
-    text(&g_font,50,ry+46,val,  g_w-100,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
+    // Label in the body font up top; the subtext/value below it in the smaller font so the
+    // two lines don't crowd each other. Baselines are spaced for the taller row height.
+    text(&g_font, 50,ry+26,label,g_w-100,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
+    text(&g_small,52,ry+50,val,  g_w-104,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
     return ry;
 }
 // --- hover tooltip: after the focused row sits still for ~3s, show a description panel ---
@@ -1179,13 +1183,17 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.01\n"
+"- Updates now show a download progress window, then prompt you to restart\n"
+"  straight into the new version - no more manual file copying.\n"
+"- Roomier Settings layout: each item's subtext no longer crowds its label.\n"
+"~~~\n"
 "1.0\n"
 "- First stable release.\n"
 "- Built-in updater: Settings > Check for updates pulls the latest GitHub\n"
 "  release and installs it in place; restart to apply.\n"
 "- Add-your-own emulators, PSP/ISO auto-move, list view, descriptions, hold-to-\n"
 "  repeat, per-version changelog - everything from the 0.x line, stabilised.\n"
-"~~~\n"
 "0.11\n"
 "- A custom emulator's Games folder now receives any downloaded file type\n"
 "  (.iso/.cso, .nup, .rvz, ...), not just .iso/.cso.\n"
@@ -1271,8 +1279,9 @@ static void draw_settings(int sel){
     { char el[256]; int o=snprintf(el,sizeof(el),"RetroArch");
       for(int i=0;i<g_ncust && o<200;i++) o+=snprintf(el+o,sizeof(el)-o,", %s",g_cust[i].name);
       snprintf(vals[S_EMU],256,"%s   (A to open)",el); }
-    snprintf(vals[S_UPDATE],256,"%s", g_upd_state==2 ? "update available   (A to install)"
-                                     : g_upd_state==4 ? "installing..."
+    snprintf(vals[S_UPDATE],256,"%s", g_upd_state==2 ? "update available   (A to download)"
+                                     : g_upd_state==4 ? "downloading..."
+                                     : g_upd_state==6 ? "downloaded   (A to restart)"
                                      : g_upd_state==5 ? "updated - restart romM2NX"
                                      : "current: v" ROMM_VER "   (A to check)");
     snprintf(vals[S_CHANGELOG],256,"what's new this version   (A to view)");
@@ -1287,7 +1296,7 @@ static void draw_settings(int sel){
         "Check GitHub for a newer release and install it in place, then restart.",
         "See what changed in this and past versions of romM2NX.",
         "Forget the saved server address and login on this console."};
-    float y=96, rh=58;
+    float y=96, rh=64;
     for(int i=0;i<NSET;i++){
         float ry=settings_row(i,sel,y,rh,labels[i],vals[i]);
         if(i==S_THEME){   // swatch strip for every theme colour, current one ringed
@@ -1307,7 +1316,7 @@ static void draw_settings(int sel){
 // Settings > Emulator settings: RetroArch, then each custom emulator, then "Add a new emulator".
 static void draw_emu_list(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Emulator settings");
-    int n=nemu(); float y=96, rh=58;
+    int n=nemu(); float y=96, rh=64;
     for(int e=0;e<n;e++){ char v[256]; snprintf(v,sizeof(v),"%d system(s) assigned   (A to open)",csv_count(emu_consoles(e)));
         settings_row(e,sel,y,rh,emu_name(e),v); }
     settings_row(n,sel,y,rh,"Add a new emulator", g_ncust<MAX_CUST?"type a name   (A)":"(limit reached)");
@@ -1366,7 +1375,7 @@ static void draw_ra_settings(int sel){
     int total=ra_row_count();
     if(sel<g_ra_scroll) g_ra_scroll=sel; if(sel>=g_ra_scroll+RA_VIS) g_ra_scroll=sel-RA_VIS+1;
     if(g_ra_scroll>total-RA_VIS) g_ra_scroll=total-RA_VIS; if(g_ra_scroll<0) g_ra_scroll=0;
-    float y=96, rh=58;
+    float y=96, rh=64;
     for(int slot=0; slot<RA_VIS; slot++){ int r=g_ra_scroll+slot; if(r>=total) break;
         char label[96],val[256]; ra_row_text(r,label,sizeof(label),val,sizeof(val));
         settings_row(slot,sel-g_ra_scroll,y,rh,label,val); }
@@ -1399,7 +1408,7 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(vals[P_SAVES],256,"%s   (A to browse)",sv[0]?sv:"(not set)");
     snprintf(vals[P_STATES],256,"%s   (A to browse)",st[0]?st:"(not set)");
     snprintf(vals[P_CONSOLES],256,"%d assigned   (A to choose)",csv_count(emu_consoles(emu)));
-    float y=96, rh=58;
+    float y=96, rh=64;
     for(int i=0;i<NPSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip((emu==1?200:300)+sel, (sel>=0&&sel<NPSET)?descs[sel]:"");
     footer("Up/Down select   A edit   B back   (rest a moment for a hint)");
@@ -1926,10 +1935,35 @@ static void launch_game(const Game*g){
 }
 
 // ---- self-update over HTTPS (libcurl) --------------------------------------
+// A small modal drawn live while the new .nro downloads (fed by the curl progress hook).
+static void draw_update_modal(void){
+    frame_begin(); topbar("Updating romM2NX");
+    float bw=760, bh=240, bx=(g_w-bw)*0.5f, by=(g_h-bh)*0.5f;
+    rect(bx,by,bw,bh, 0.07f,0.07f,0.09f,0.98f);
+    rect(bx,by,bw,3, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    text(&g_font,bx+30,by+54,"Downloading update...",bw-60,g_on[0],g_on[1],g_on[2],1.0f);
+    float px=bx+30, py=by+96, pw=bw-60, ph=28;
+    rect(px,py,pw,ph, 0.03f,0.03f,0.05f,1.0f);
+    double frac = g_upd_total>0 ? g_upd_now/g_upd_total : 0; if(frac<0)frac=0; if(frac>1)frac=1;
+    rect(px,py,(float)(pw*frac),ph, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    char line[96];
+    if(g_upd_total>0) snprintf(line,sizeof(line),"%.1f / %.1f MB   (%d%%)",g_upd_now/1048576.0,g_upd_total/1048576.0,(int)(frac*100));
+    else              snprintf(line,sizeof(line),"%.1f MB",g_upd_now/1048576.0);
+    text(&g_small,px,py+ph+30,line,pw,TXT_R,TXT_G,TXT_B,1.0f);
+    text(&g_small,bx+30,by+bh-22,"Keep romM2NX open until this finishes.",bw-60,DIM_R,DIM_G,DIM_B,1.0f);
+    frame_end();
+}
+// curl progress hook: stash byte counts and paint a frame so the bar moves during the transfer.
+static int upd_progress(void*p,curl_off_t dltotal,curl_off_t dlnow,curl_off_t ultotal,curl_off_t ulnow){
+    (void)p;(void)ultotal;(void)ulnow;
+    g_upd_total=(double)dltotal; g_upd_now=(double)dlnow;
+    draw_update_modal();
+    return 0;
+}
 // Downloads a URL to a file, following redirects (GitHub asset URLs 302 to a CDN).
 // NOTE: TLS peer verification is disabled for now (no CA bundle on the console); this
 // is a known limitation to harden later, acceptable for fetching a public release.
-static int https_to_file(const char*url,const char*path){
+static int https_to_file(const char*url,const char*path,int progress){
     FILE*f=fopen(path,"wb"); if(!f) return 0;
     CURL*c=curl_easy_init(); if(!c){ fclose(f); return 0; }
     curl_easy_setopt(c,CURLOPT_URL,url);
@@ -1940,6 +1974,9 @@ static int https_to_file(const char*url,const char*path){
     curl_easy_setopt(c,CURLOPT_USERAGENT,"romM2NX");     // GitHub requires a User-Agent
     curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,15L);
     curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);
+    if(progress){ curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);
+                  curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,upd_progress);
+                  curl_easy_setopt(c,CURLOPT_XFERINFODATA,NULL); }
     CURLcode r=curl_easy_perform(c);
     long code=0; curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code);
     curl_easy_cleanup(c); fclose(f);
@@ -1950,7 +1987,7 @@ static int https_to_file(const char*url,const char*path){
 // Ask GitHub for the latest release; fill g_upd_tag / g_upd_url and set g_upd_state.
 static void check_update(void){
     char jp[256]; snprintf(jp,sizeof(jp),"%s/update.json",BASE_DIR);
-    if(!https_to_file(GH_LATEST,jp)){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no network or GitHub unreachable"); return; }
+    if(!https_to_file(GH_LATEST,jp,0)){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no network or GitHub unreachable"); return; }
     long len=0; char*body=NULL; FILE*f=fopen(jp,"rb");
     if(f){ fseek(f,0,SEEK_END); len=ftell(f); fseek(f,0,SEEK_SET); if(len>0&&len<2000000){ body=malloc(len+1); if(body){ if(fread(body,1,len,f)!=(size_t)len){ free(body); body=NULL; } else body[len]=0; } } fclose(f); }
     if(!body){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - couldn't read response"); return; }
@@ -1970,22 +2007,40 @@ static void check_update(void){
     if(!tag[0]){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no release found"); }
     else if(!strcmp(t,ROMM_VER)){ g_upd_state=1; snprintf(g_result,sizeof(g_result),"Up to date (v%s)",ROMM_VER); }
     else if(!g_upd_url[0]){ g_upd_state=3; snprintf(g_result,sizeof(g_result),"%s is out, but it has no .nro asset yet",tag); }
-    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s available - press A to install",tag); }
+    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s available - press A to download",tag); }
     cJSON_Delete(root);
 }
-// Download the new .nro beside the running one, swap it in, and relaunch into it.
+// Step 1: download the new .nro beside the running one (progress window shown live).
+// Leaves the current app untouched; the swap happens only once the user confirms the restart.
 static void do_update(void){
     if(g_upd_state!=2 || !g_upd_url[0]) return;
     if(!g_self_nro[0]){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Can't self-update: launch path unknown. Download manually from GitHub."); return; }
-    g_upd_state=4; copy_field(g_result,sizeof(g_result),"Downloading update...");
-    char tmp[600]; snprintf(tmp,sizeof(tmp),"%s.new",g_self_nro);
-    if(!https_to_file(g_upd_url,tmp)){ remove(tmp); g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update download failed - left current version in place"); return; }
-    struct stat st; if(stat(tmp,&st)!=0 || st.st_size<65536){ remove(tmp); g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update file looks too small - aborted"); return; }
+    g_upd_state=4; g_upd_now=g_upd_total=0;
+    snprintf(g_upd_tmp,sizeof(g_upd_tmp),"%s.new",g_self_nro);
+    if(!https_to_file(g_upd_url,g_upd_tmp,1)){ remove(g_upd_tmp); g_upd_tmp[0]=0; g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update download failed - left current version in place"); return; }
+    struct stat st; if(stat(g_upd_tmp,&st)!=0 || st.st_size<65536){ remove(g_upd_tmp); g_upd_tmp[0]=0; g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update file looks too small - aborted"); return; }
+    g_upd_state=6;   // downloaded; wait for the restart prompt
+}
+// The "update ready" prompt shown after the download finishes.
+static void draw_update_done_modal(void){
+    frame_begin(); topbar("Update ready");
+    float bw=760, bh=240, bx=(g_w-bw)*0.5f, by=(g_h-bh)*0.5f;
+    rect(bx,by,bw,bh, 0.07f,0.07f,0.09f,0.98f);
+    rect(bx,by,bw,3, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    char l[96]; snprintf(l,sizeof(l),"Update %s downloaded.",g_upd_tag[0]?g_upd_tag:"");
+    text(&g_font,bx+30,by+58,l,bw-60,g_on[0],g_on[1],g_on[2],1.0f);
+    text(&g_small,bx+30,by+100,"romM2NX will close and reopen on the new version.",bw-60,TXT_R,TXT_G,TXT_B,1.0f);
+    text(&g_font,bx+30,by+bh-34,"A  Restart now         B  Later",bw-60,g_acc[0],g_acc[1],g_acc[2],1.0f);
+    frame_end();
+}
+// Step 2: swap the downloaded .nro in and relaunch into it (called when the user picks "Restart now").
+static void apply_update_and_restart(void){
     remove(g_self_nro);
-    if(rename(tmp,g_self_nro)!=0){ g_upd_state=3; snprintf(g_result,sizeof(g_result),"Couldn't replace the app file (errno %d)",errno); return; }
+    if(rename(g_upd_tmp,g_self_nro)!=0){ g_upd_state=3; snprintf(g_result,sizeof(g_result),"Couldn't replace the app file (errno %d)",errno); return; }
+    g_upd_tmp[0]=0;
     logline("updated to %s at %s",g_upd_tag,g_self_nro);
-    if(envHasNextLoad()){ static char a[600]; snprintf(a,sizeof(a),"\"%s\"",g_self_nro); envSetNextLoad(g_self_nro,a); g_launch=1; }
-    g_upd_state=5; snprintf(g_result,sizeof(g_result),"Updated to %s - restarting...",g_upd_tag);
+    if(envHasNextLoad()){ static char a[600]; snprintf(a,sizeof(a),"\"%s\"",g_self_nro); envSetNextLoad(g_self_nro,a); g_launch=1; g_upd_state=5; }
+    else { g_upd_state=5; snprintf(g_result,sizeof(g_result),"Updated to %s - please relaunch romM2NX",g_upd_tag); }
 }
 // Delete a game's downloaded ROM from the SD card (two-press confirm from the detail screen).
 static double g_del_confirm_until=0;
@@ -2372,6 +2427,14 @@ int main(int argc, char**argv){
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(g_cl_scroll>0)g_cl_scroll--; }
             if(k&(HidNpadButton_A|HidNpadButton_B)) changelog_dismiss();
             if(g_changelog){ draw_changelog(g_cl_scroll, !g_cl_first); continue; }
+        }
+
+        // Update-ready prompt (after a download finishes): A restarts into the new build, B defers.
+        if(g_upd_state==6){
+            if(k&HidNpadButton_A){ apply_update_and_restart(); if(g_launch) break; continue; }
+            if(k&HidNpadButton_B){ if(g_upd_tmp[0]) remove(g_upd_tmp); g_upd_tmp[0]=0; g_upd_state=2;
+                copy_field(g_result,sizeof(g_result),"Update ready - install it anytime from Check for updates"); continue; }
+            draw_update_done_modal(); continue;
         }
 
         if(g_tab==0){                      // ---------- Library ----------
