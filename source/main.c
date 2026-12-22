@@ -68,7 +68,7 @@ static unsigned char g_img[1<<20];   // 1 MB scratch for cover downloads
 
 typedef struct { int id; char name[128]; char platform[48]; char slug[32]; char path[256];
                  char cover[256]; GLuint tex; int texw, texh; int cover_state; int installed;
-                 char desc[768]; int desc_state; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
+                 char desc[768]; int desc_state; long size; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
 static Game g_games[MAX_GAMES];
 static int  g_ngames = 0;
 static int  g_total = 0;      // total games the server reports for this platform
@@ -121,7 +121,7 @@ static char  g_upd_url[512]  = "";    // download URL of that release's .nro ass
 static char  g_upd_tmp[600]  = "";    // temp path the new .nro downloads to, before the swap
 static double g_upd_now=0, g_upd_total=0;   // bytes for the download progress window
 static int   g_upd_state     = 0;     // 0 idle, 1 up-to-date, 2 available, 3 error, 4 downloading, 5 done, 6 downloaded-ready-to-restart
-enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST, SUB_SERVER };   // Settings sub-screens (SUB_SERVER = server/login/downloads/updates)
+enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST, SUB_SERVER, SUB_MISS, SUB_MISSG };   // Settings sub-screens
 static int   g_subscreen = SUB_MAIN;
 // Touchscreen. A quick press+release (no drag) is a tap; a drag scrolls. Last-frame
 // scroll offsets are shared with the draw code so taps hit what's actually on screen.
@@ -145,7 +145,7 @@ static double now_sec(void);                 // defined later; used by the UI fo
 typedef struct { int active, sock, state; FILE*f; long done, total; char name[128]; char slug[32]; char fname[256];
                  long rate_last_bytes; double rate_last_t; float rate; } DL; // name=display, fname=on-disk file; state: 1 active,2 done,3 fail
 static DL g_dl = { .sock=-1 };
-#define MAX_QUEUE 64
+#define MAX_QUEUE 512
 typedef struct { int id; char name[128]; char slug[32]; } QItem;
 static QItem g_queue[MAX_QUEUE]; static int g_qhead=0, g_qcount=0;
 
@@ -456,6 +456,7 @@ static void reset_games(void){
     g_ngames=0; g_total=0; g_offset=0; g_texcount=0;
 }
 // Append one page of games to g_games (does not reset). Returns # added, or -1 on error.
+static void fold_ascii(char*dst,size_t n,const char*src);
 static int parse_append(const char*body){
     cJSON*root=cJSON_Parse(body); if(!root)return -1;
     cJSON*items=cJSON_GetObjectItemCaseSensitive(root,"items"); if(!cJSON_IsArray(items)){cJSON_Delete(root);return -1;}
@@ -466,11 +467,13 @@ static int parse_append(const char*body){
              *jplat=cJSON_GetObjectItem(it,"platform_display_name"),*jpath=cJSON_GetObjectItem(it,"full_path");
         Game*g=&g_games[g_ngames]; g->id=cJSON_IsNumber(jid)?jid->valueint:0;
         const char*nm=(cJSON_IsString(jname)&&jname->valuestring[0])?jname->valuestring:(cJSON_IsString(jfs)?jfs->valuestring:"(unknown)");
-        copy_field(g->name,sizeof(g->name),nm);
+        fold_ascii(g->name,sizeof(g->name),nm);
         copy_field(g->platform,sizeof(g->platform),cJSON_IsString(jplat)?jplat->valuestring:"?");
         cJSON*jslug=cJSON_GetObjectItem(it,"platform_slug");
         copy_field(g->slug,sizeof(g->slug),cJSON_IsString(jslug)?jslug->valuestring:"");
         copy_field(g->path,sizeof(g->path),cJSON_IsString(jpath)?jpath->valuestring:"");
+        cJSON*jsz=cJSON_GetObjectItem(it,"fs_size_bytes");
+        g->size=cJSON_IsNumber(jsz)?(long)jsz->valuedouble:0;
         cJSON*jcov=cJSON_GetObjectItem(it,"path_cover_small");
         copy_field(g->cover,sizeof(g->cover),cJSON_IsString(jcov)?jcov->valuestring:"");
         char*qm=strchr(g->cover,'?'); if(qm)*qm=0;   // drop ?ts= cache-buster
@@ -484,7 +487,57 @@ static int parse_append(const char*body){
     cJSON_Delete(root); return added;
 }
 static int parse_games(const char*body){ reset_games(); return parse_append(body); }
+static void fold_ascii(char*dst,size_t n,const char*src){
+    size_t o=0; const unsigned char*p=(const unsigned char*)src;
+    while(*p&&o+1<n){
+        unsigned c; int len=1;
+        if(p[0]<0x80){ c=p[0]; len=1; }
+        else if((p[0]&0xE0)==0xC0&&p[1]){ c=((p[0]&0x1F)<<6)|(p[1]&0x3F); len=2; }
+        else if((p[0]&0xF0)==0xE0&&p[1]&&p[2]){ c=((p[0]&0x0F)<<12)|((p[1]&0x3F)<<6)|(p[2]&0x3F); len=3; }
+        else if((p[0]&0xF8)==0xF0&&p[1]&&p[2]&&p[3]){ c=((p[0]&0x07)<<18)|((p[1]&0x3F)<<12)|((p[2]&0x3F)<<6)|(p[3]&0x3F); len=4; }
+        else { p++; continue; }
+        p+=len;
+        char r=0;
+        if(c<0x80) r=(char)c;
+        else if(c>=0xC0&&c<=0xC5) r='A'; else if(c==0xC7) r='C';
+        else if(c>=0xC8&&c<=0xCB) r='E'; else if(c>=0xCC&&c<=0xCF) r='I';
+        else if(c==0xD0) r='D'; else if(c==0xD1) r='N';
+        else if(c>=0xD2&&c<=0xD6) r='O'; else if(c==0xD8) r='O';
+        else if(c>=0xD9&&c<=0xDC) r='U'; else if(c==0xDD) r='Y';
+        else if(c>=0xE0&&c<=0xE5) r='a'; else if(c==0xE7) r='c';
+        else if(c>=0xE8&&c<=0xEB) r='e'; else if(c>=0xEC&&c<=0xEF) r='i';
+        else if(c==0xF0) r='d'; else if(c==0xF1) r='n';
+        else if(c>=0xF2&&c<=0xF6) r='o'; else if(c==0xF8) r='o';
+        else if(c>=0xF9&&c<=0xFC) r='u'; else if(c==0xFD||c==0xFF) r='y';
+        else if(c==0x100||c==0x101) r='a'; else if(c==0x112||c==0x113) r='e';
+        else if(c==0x118||c==0x119) r='i'; else if(c==0x14C||c==0x14D) r='o';
+        else if(c==0x150||c==0x151) r='o'; else if(c==0x154||c==0x155) r='r';
+        else if(c==0x16A||c==0x16B) r='u'; else if(c==0x170||c==0x171) r='u';
+        if(r&&o+1<n) dst[o++]=r;
+    }
+    dst[o]=0;
+    if(!o){ copy_field(dst,n,src); }        // nothing foldable - keep the original
+}
+
 static void make_auth(char*auth,int size){ char c[132]; snprintf(c,sizeof(c),"%s:%s",g_user,g_pass); char b[256]; base64_encode(c,b,sizeof(b)); snprintf(auth,size,"Authorization: Basic %s\r\n",b); }
+static char  g_search[64] = "";
+static char  g_searchq[192] = "";
+static void build_searchq(void){
+    char enc[128]; size_t o=0;
+    for(const char*q=g_search; *q && o<sizeof(enc)-6; q++){
+        unsigned char c=(unsigned char)*q;
+        if(c=='%'){enc[o++]='%';enc[o++]='2';enc[o++]='5';}
+        else if(c==' '){enc[o++]='%';enc[o++]='2';enc[o++]='0';}
+        else if(c=='&'){enc[o++]='%';enc[o++]='2';enc[o++]='6';}
+        else if(c=='#'){enc[o++]='%';enc[o++]='2';enc[o++]='3';}
+        else if(c=='?'){enc[o++]='%';enc[o++]='3';enc[o++]='F';}
+        else enc[o++]=c;
+    }
+    enc[o]=0;
+    if(enc[0]) snprintf(g_searchq,sizeof(g_searchq),"&search_term=%s",enc);
+    else g_searchq[0]=0;
+}
+
 // Ping the RomM server (/api/heartbeat is public). Returns 1 if reachable with HTTP 200.
 // Fills g_conn_result with a human-readable outcome either way.
 static int test_connection(void){
@@ -500,7 +553,7 @@ static int load_games(void){
     if(g_host[0]==0){logline("Set server first"); return -1;}
     if(g_user[0]==0){ if(!ask("RomM username",0,g_user,sizeof(g_user)))return -1; if(!ask("RomM password",1,g_pass,sizeof(g_pass))){g_user[0]=0;return -1;} }
     char auth[320]; make_auth(auth,sizeof(auth)); logline("Loading games from %s:%s",g_host,g_port);
-    char path[64]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0",PAGE_LIMIT);
+    char path[192]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0%s",PAGE_LIMIT,g_searchq);
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply"); return -1;}
     if(!status_is_200(g_resp)){ logline("login/perm problem - clearing"); g_user[0]=0; g_pass[0]=0; return -1; }
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
@@ -531,7 +584,7 @@ static int load_platforms(void){
 static int load_games_for_platform(int pid, const char*pname){
     reset_games(); g_cur_pid=pid; copy_field(g_cur_platform,sizeof(g_cur_platform),pname?pname:"");
     char auth[320]; make_auth(auth,sizeof(auth));
-    char path[96]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=0",pid,PAGE_LIMIT);
+    char path[192]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=0%s",pid,PAGE_LIMIT,g_searchq);
     logline("Loading platform %d (%s)",pid,pname?pname:"");
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply"); return -1;}
     if(!status_is_200(g_resp)){logline("roms not 200"); return -1;}
@@ -540,11 +593,25 @@ static int load_games_for_platform(int pid, const char*pname){
     g_offset=g_ngames; logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
 }
 
+static int load_search_all(void){
+    reset_games(); g_cur_pid=0; copy_field(g_cur_platform,sizeof(g_cur_platform),"Search");
+    char auth[320]; make_auth(auth,sizeof(auth));
+    char path[224]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0%s",PAGE_LIMIT,g_searchq);
+    logline("Search all: %s",g_search);
+    int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply (search)"); return -1;}
+    if(!status_is_200(g_resp)){logline("search not 200"); return -1;}
+    char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
+    int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
+    g_offset=g_ngames; logline("Search: %d of %d games",g_ngames,g_total); return g_ngames;
+}
+
 // Fetch the next page for the current platform and append. Returns # added.
 static int load_more(void){
     if(g_ngames>=g_total || g_ngames>=MAX_GAMES) return 0;
     char auth[320]; make_auth(auth,sizeof(auth));
-    char path[96]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=%d",g_cur_pid,PAGE_LIMIT,g_offset);
+    char path[224];
+    if(g_cur_pid) snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=%d%s",g_cur_pid,PAGE_LIMIT,g_offset,g_searchq);
+    else snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=%d%s",PAGE_LIMIT,g_offset,g_searchq);
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return 0;
     if(!status_is_200(g_resp)) return 0;
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
@@ -784,7 +851,7 @@ static void draw_list(int sel){
         if(g_qcount>0) snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (+%d queued)",g_dl.name,pct,g_qcount);
         else snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (Downloads tab)",g_dl.name,pct);
         footer(fs); }
-    else footer("D-pad move   A open   B systems   Y list view   L/R tabs");
+    else { char fh[200]; if(g_search[0]) snprintf(fh,sizeof(fh),"Filter: %s    ZL clear   RS launch   ZR search   Y list   B systems",g_search); else snprintf(fh,sizeof(fh),"D-pad move   A open   B systems   RS launch   ZR search   Y list   L/R tabs"); footer(fh); }
     draw_toast();
     frame_end();
     // lazily load one visible cover per frame so the UI stays responsive
@@ -822,7 +889,7 @@ static void draw_list_text(int sel){
     }
     if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
         snprintf(fs,sizeof(fs),"Downloading %s  %d%%",g_dl.name,pct); footer(fs); }
-    else footer("D-pad move   A open   B systems   Y grid view   L/R tabs");
+    else { char fh[200]; if(g_search[0]) snprintf(fh,sizeof(fh),"Filter: %s    ZL clear   RS launch   ZR search   Y grid   B systems",g_search); else snprintf(fh,sizeof(fh),"D-pad move   A open   B systems   RS launch   ZR search   Y grid   L/R tabs"); footer(fh); }
     draw_toast();
     frame_end();
     for(int i=scroll;i<g_ngames && i<scroll+vis;i++) if(g_games[i].cover_state==0){ load_cover(&g_games[i]); break; }
@@ -982,7 +1049,7 @@ static void draw_platforms(int sel){
         char cnt[32]; snprintf(cnt,sizeof(cnt),"%d games",g_platforms[i].count);
         text(&g_font,g_w-260,base,cnt,220,DIM_R,DIM_G,DIM_B,1.0f);
     }
-    footer("Up/Down move   A open system   B menu   + exit");
+    { char fh[200]; if(g_search[0]) snprintf(fh,sizeof(fh),"Filter: %s    ZR search   ZL clear   B menu",g_search); else snprintf(fh,sizeof(fh),"Up/Down move   A open system   ZR search all   B menu   + exit"); footer(fh); }
     frame_end();
 }
 
@@ -1149,7 +1216,9 @@ static void draw_downloads(int sel){
         text(&g_font,44,base,g_dlf[i],g_w-80-szw,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
         if(sz[0]) text(&g_font,g_w-28-text_w(&g_font,sz),base,sz,0,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
     }
-    footer("L/R switch tab   Up/Down scroll   + exit");
+    if(g_qcount>0) footer("L/R tabs   Up/Down scroll   Y cancel waiting downloads   - delete file   + exit");
+    else           footer("L/R tabs   Up/Down scroll   - delete file   + exit");
+    draw_toast();
     frame_end();
 }
 
@@ -1157,11 +1226,11 @@ static void draw_downloads(int sel){
 enum { FB_DLDIR, FB_RA_PLAYLIST, FB_RA_SAVES, FB_RA_STATES, FB_RA_NRO,
        FB_CUST_NRO, FB_CUST_GAMES, FB_CUST_SAVES, FB_CUST_STATES };   // custom-emulator targets use g_fb.emu
 // Main Settings screen (server/login/downloads moved into the Server setup submenu below).
-enum { S_SERVERSETUP, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
+enum { S_SERVERSETUP, S_MISSING, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
 // Server setup submenu rows.
 enum { SV_SERVER, SV_USER, SV_PASS, SV_TEST, SV_DLDIR, SV_BETA, SV_CLEAR, NSVSET };
 enum { R_NRO, R_PLAYLIST, R_SAVES, R_STATES, R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
-enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, NPSET }; // custom-emulator config rows
+enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, P_MENU, NPSET }; // custom-emulator config rows
 
 // Draw one label/value settings row with the shared look. Returns the row's top y.
 static float settings_row(int i,int sel,float y,float rh,const char*label,const char*val){
@@ -1291,9 +1360,14 @@ static void changelog_dismiss(void){
     g_changelog=0;
     if(g_cl_first){ copy_field(g_seenver,sizeof(g_seenver),ROMM_VER); save_config(); g_cl_first=0; }
 }
+static int  g_nmiss=0, g_miss_total=0, g_miss_scanned=0;
+static struct { int pid, missing, total; long bytes; } g_miss[MAX_PLATFORMS];
+static int g_nmg=0;
+static struct { int id; char name[128]; char slug[32]; long size; } g_mg[1000];
+
 static void draw_settings(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Settings");
-    const char* labels[NSET]={"Server setup","Theme color","Emulator settings","Check for updates","Change logs"};
+    const char* labels[NSET]={"Server setup","Missing downloads","Theme color","Emulator settings","Check for updates","Change logs"};
     char vals[NSET][256];
     snprintf(vals[S_SERVERSETUP],256,"server, login, downloads, update channel   (A to open)");
     snprintf(vals[S_THEME],256,"%s   (Left/Right to change)",THEME_NAMES[g_theme]);
@@ -1308,8 +1382,12 @@ static void draw_settings(int sel){
       if(g_beta) snprintf(vals[S_UPDATE],256,"BETA channel  -  %s",st);
       else       snprintf(vals[S_UPDATE],256,"%s",st); }
     snprintf(vals[S_CHANGELOG],256,"what's new this version   (A to view)");
+    snprintf(vals[S_MISSING],256,g_miss_scanned ? "%d missing across %d system(s)   (A to re-scan)"
+                                               : "compare RomM against the SD card   (A to scan)",
+                                               g_miss_total,g_nmiss);
     static const char* descs[NSET]={
         "Server address, login, download folder, connection test, and update channel.",
+        "Compare your RomM library against the files on the SD card, then queue everything missing.",
         "Accent color used throughout the app. Press Left/Right to change it.",
         "Per-emulator setup: launch paths, folders, and which systems each one runs.",
         "Check GitHub for a newer release and install it in place, then restart.",
@@ -1646,7 +1724,7 @@ static void start_download(int id, const char*name, const char*slugin){
     copy_field(g_dl.slug,sizeof(g_dl.slug),slug);
     copy_field(g_dl.fname,sizeof(g_dl.fname),fname);        // the actual name the file is saved under (for post-download moves)
     char dir[320]; mkdir(g_dl_base,0777); snprintf(dir,sizeof(dir),"%s/%s",g_dl_base,slug); mkdir(dir,0777);
-    char full[600]; snprintf(full,sizeof(full),"%s/%s",dir,fname);
+    char full[600]; snprintf(full,sizeof(full),"%s/%s.part",dir,fname);   // .part until every byte has arrived
     int fd=open(full,O_WRONLY|O_CREAT|O_TRUNC,0777);
     if(fd<0){ logline("can't create %s: %s",full,strerror(errno)); dl_fail("open file"); return; }
     if(total>0 && ftruncate(fd,total)!=0){ lseek(fd,total-1,SEEK_SET); char z=0; (void)write(fd,&z,1); lseek(fd,0,SEEK_SET); }  // preallocate
@@ -1663,12 +1741,32 @@ static void start_download(int id, const char*name, const char*slugin){
     logline("download started: %s -> %s (%ld bytes, %ld chunk%s, %d worker%s)",fname,dir,total,g_nchunks,g_nchunks>1?"s":"",W,W>1?"s":"");
 }
 
-static void enqueue_dl(Game*g){
+static int queue_has(int id){ for(int i=0;i<g_qcount;i++) if(g_queue[(g_qhead+i)%MAX_QUEUE].id==id) return 1; return 0; }
+static void enqueue_q(int id,const char*name,const char*slug){
+    if(queue_has(id)) return;                       // already waiting
     if(g_qcount>=MAX_QUEUE){ logline("queue full"); return; }
     int idx=(g_qhead+g_qcount)%MAX_QUEUE;
-    g_queue[idx].id=g->id; copy_field(g_queue[idx].name,sizeof(g_queue[idx].name),g->name);
-    copy_field(g_queue[idx].slug,sizeof(g_queue[idx].slug),g->slug);
-    g_qcount++; logline("queued: %s (%d in queue)",g->name,g_qcount);
+    g_queue[idx].id=id; copy_field(g_queue[idx].name,sizeof(g_queue[idx].name),name);
+    copy_field(g_queue[idx].slug,sizeof(g_queue[idx].slug),slug);
+    g_qcount++; logline("queued: %s (%d in queue)",name,g_qcount);
+}
+static void enqueue_dl(Game*g){
+    if(g->installed) return;                       // already on the card
+    enqueue_q(g->id,g->name,g->slug);
+}
+static void clear_queue(void){ g_qhead=0; g_qcount=0; logline("download queue cleared"); }
+
+static double g_quit_until=0;
+static void stop_downloads(void){          // join workers before tearing down sockets/EGL
+    if(g_dl.active){
+        __atomic_store_n(&g_seg_err,1,__ATOMIC_RELEASE);      // workers stop claiming chunks
+        for(int i=0;i<g_nwk;i++) threadWaitForExit(&g_wkth[i]);
+        g_dl.active=0; g_wkrun=0; g_nwk=0;
+        if(g_wfd>=0){ close(g_wfd); g_wfd=-1; }
+        if(g_dl.sock>=0){ close(g_dl.sock); g_dl.sock=-1; }
+        logline("downloads stopped on exit");
+    }
+    g_qhead=0; g_qcount=0;
 }
 static void start_next(void){
     if(g_dl.active || g_qcount==0) return;
@@ -2135,6 +2233,13 @@ static void pump_download(void){
     } else {
         g_dl.state=2;
         logline("download done: %s (%ld of %ld bytes written)",g_dl.name,g_written,g_dl.total);
+        // Renamed from <fname>.part only now, so the file's presence means
+        // "complete". An interrupted download leaves the .part behind, which
+        // refresh_installed() and the missing scan then correctly ignore.
+        { char part[700],fin2[700];
+          snprintf(part,sizeof(part),"%s/%s/%s.part",g_dl_base,g_dl.slug,g_dl.fname);
+          snprintf(fin2,sizeof(fin2),"%s/%s/%s",g_dl_base,g_dl.slug,g_dl.fname);
+          if(rename(part,fin2)!=0) logline("rename failed for %s (errno %d)",g_dl.fname,errno); }
         write_playlist(g_dl.slug);
         // PPSSPP can't point elsewhere for ISOs, so move a finished PSP disc image into its
         // Games folder: if the routed emulator has one set, move the finished file into it
@@ -2303,6 +2408,111 @@ static void fb_input(u64 k){
 // ---- console picker: assign platforms to an emulator with checkboxes ---------
 typedef struct { int active, emu, sel; } ConsolePick;   // emu: 0 = RetroArch, 1 = SW2PS2, 2 = PPSSPP
 static ConsolePick g_cp;
+static void restore_library(void){
+    if(g_cur_pid) load_games_for_platform(g_cur_pid,g_cur_platform);
+    else if(g_nplat>0) load_games_for_platform(g_platforms[0].id,g_platforms[0].name);
+    refresh_installed();
+}
+static void scan_missing(void){
+    g_nmiss=0; g_miss_total=0;
+    for(int i=0;i<g_nplat;i++){
+        if(load_games_for_platform(g_platforms[i].id,g_platforms[i].name)>0){
+            refresh_installed();
+            int tot=g_ngames, miss=0; long by=0;
+            for(int j=0;j<g_ngames;j++) if(!g_games[j].installed){ miss++; by+=g_games[j].size; }
+            if(miss && g_nmiss<MAX_PLATFORMS){
+                g_miss[g_nmiss].pid=g_platforms[i].id; g_miss[g_nmiss].missing=miss; g_miss[g_nmiss].total=tot;
+                g_miss[g_nmiss].bytes=by;
+                g_nmiss++; g_miss_total+=miss; } } }
+    logline("missing scan: %d across %d system(s)",g_miss_total,g_nmiss);
+    restore_library();
+}
+static void queue_missing_pid(int pid){
+    for(int i=0;i<g_nplat;i++) if(g_platforms[i].id==pid){
+        if(load_games_for_platform(pid,g_platforms[i].name)>0){
+            refresh_installed();
+            for(int j=0;j<g_ngames;j++) if(!g_games[j].installed) enqueue_dl(&g_games[j]); }
+        break; }
+    start_next();
+}
+static void queue_missing(void){
+    for(int i=0;i<g_nmiss;i++) queue_missing_pid(g_miss[i].pid);
+    restore_library();
+}
+
+#include <sys/statvfs.h>
+static void sd_free(char*out,int osz){        // free space on the SD card, via statvfs
+    struct statvfs v;
+    if(statvfs("sdmc:/",&v)==0)
+        snprintf(out,osz,"%.1f GB free of %.1f GB",
+                 (double)v.f_bavail*v.f_frsize/1e9,(double)v.f_blocks*v.f_frsize/1e9);
+    else copy_field(out,osz,"");
+}
+
+static void load_missing_games(int pid){
+    g_nmg=0;
+    const char*pn="?";
+    for(int i=0;i<g_nplat;i++) if(g_platforms[i].id==pid){ pn=g_platforms[i].name; break; }
+    if(load_games_for_platform(pid,pn)>0){
+        refresh_installed();
+        for(int j=0;j<g_ngames && g_nmg<1000;j++) if(!g_games[j].installed){
+            g_mg[g_nmg].id=g_games[j].id;
+            copy_field(g_mg[g_nmg].name,sizeof(g_mg[g_nmg].name),g_games[j].name);
+            copy_field(g_mg[g_nmg].slug,sizeof(g_mg[g_nmg].slug),g_games[j].slug);
+            g_mg[g_nmg].size=g_games[j].size; g_nmg++; } }
+    restore_library();
+}
+
+static int g_missg_scroll=0;
+static void draw_missg(int sel){
+    frame_begin(); topbar("Missing games");
+    float y=96, rh=58;
+    int nrows=g_nmg+1;                       // rows plus the "Queue all" row
+    int vis=(int)((g_h-60-y)/rh); if(vis<1)vis=1;
+    int scroll=g_missg_scroll;
+    if(sel<scroll)scroll=sel;
+    if(sel>=scroll+vis)scroll=sel-vis+1;
+    if(scroll>nrows-vis)scroll=nrows-vis;
+    if(scroll<0)scroll=0;
+    g_missg_scroll=scroll;
+    for(int i=scroll;i<nrows&&i<scroll+vis;i++){
+        char lab[128], val[64], hs[24];
+        if(i<g_nmg){
+            human_size(g_mg[i].size,hs,sizeof(hs));
+            copy_field(lab,sizeof(lab),g_mg[i].name);
+            snprintf(val,sizeof(val),"%s   (A to queue)",hs[0]?hs:"size unknown");
+        } else {
+            copy_field(lab,sizeof(lab),"Queue all");
+            snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_nmg);
+        }
+        settings_row(i,sel,y-scroll*rh,rh,lab,val);
+    }
+    footer("Up/Down select   A queue   B back");
+    draw_toast();
+    frame_end();
+}
+
+static void draw_miss(int sel){
+    char fr[64]; sd_free(fr,sizeof(fr));
+    frame_begin(); topbar("Missing downloads");
+    float y=96, rh=64;
+    for(int i=0;i<g_nmiss;i++){
+        char lab[64], val[96]; const char*pn="?";
+        for(int p=0;p<g_nplat;p++) if(g_platforms[p].id==g_miss[i].pid){ pn=g_platforms[p].name; break; }
+        copy_field(lab,sizeof(lab),pn);
+        char hs[24]; human_size(g_miss[i].bytes,hs,sizeof(hs));
+        snprintf(val,sizeof(val),"%d missing of %d   %s   (A to open, Y to queue)",
+                 g_miss[i].missing,g_miss[i].total,hs);
+        settings_row(i,sel,y,rh,lab,val);
+    }
+    char val[96]; snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_miss_total);
+    settings_row(g_nmiss,sel,y,rh,"Download all",val);
+    footer("Up/Down select   A open   Y queue system   B back");
+    if(fr[0]){ float fw=text_w(&g_font,fr);
+               text(&g_font,g_w-40-fw,g_h-18,fr,0,g_acc[0],g_acc[1],g_acc[2],1.0f); }
+    frame_end();
+}
+
 static int load_platforms(void);                        // forward decl (defined earlier)
 static void cpick_open(int emu){
     g_cp.active=1; g_cp.emu=emu; g_cp.sel=0;
@@ -2473,7 +2683,16 @@ int main(int argc, char**argv){
 
     while(appletMainLoop()){
         padUpdate(&pad); u64 k=padGetButtonsDown(&pad);
-        if(k&HidNpadButton_Plus)break;
+        if(k&HidNpadButton_Plus){
+            if(g_dl.active || g_qcount>0){
+                if(now_sec()<g_quit_until){ stop_downloads(); break; }
+                g_quit_until=now_sec()+4.0;
+                char m[96];
+                if(g_dl.active) snprintf(m,sizeof(m),"Download in progress - press + again to quit");
+                else            snprintf(m,sizeof(m),"%d queued - press + again to quit",g_qcount);
+                toast(m);
+            } else break;
+        }
         // Hold-to-repeat for the d-pad / stick directions: after a short delay, a held
         // direction fires repeatedly so you can scroll long lists without tapping each step.
         { static const u64 RPT = HidNpadButton_Up|HidNpadButton_Down|HidNpadButton_Left|HidNpadButton_Right
@@ -2546,6 +2765,11 @@ int main(int argc, char**argv){
                 if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(psel<g_nplat-1)psel++; }
                 if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(psel>0)psel--; }
                 if(k&HidNpadButton_A){ if(g_nplat>0 && load_games_for_platform(g_platforms[psel].id,g_platforms[psel].name)>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); } }
+                if(k&HidNpadButton_ZR){ char t[64]; t[0]=0;
+                    if(ask("Search all systems",0,t,sizeof(t))){
+                        copy_field(g_search,sizeof(g_search),t); build_searchq();
+                        if(load_search_all()>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); } } }
+                if(k&HidNpadButton_ZL){ if(g_search[0]){ g_search[0]=0; g_searchq[0]=0; toast("Search cleared"); } }
                 draw_platforms(psel);
             } else if(lmode==MODE_LIST){
                 if(k&HidNpadButton_Y){ g_view^=1; }           // toggle cover grid <-> text list
@@ -2564,7 +2788,18 @@ int main(int argc, char**argv){
                     if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel-GRID_COLS>=0)gsel-=GRID_COLS; }
                     if(gsel >= g_ngames - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
                 }
-                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=D_DOWNLOAD; g_detail_open_t=now_sec(); }
+                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=(gsel<g_ngames&&g_games[gsel].installed)?D_PLAY:D_DOWNLOAD; g_detail_open_t=now_sec(); }
+                if(k&HidNpadButton_ZR){ char t[64]; t[0]=0;
+                    if(ask("Search RomM (blank = clear)",0,t,sizeof(t))){
+                        copy_field(g_search,sizeof(g_search),t); build_searchq();
+                        if(g_cur_pid==0) load_search_all();               // was a cross-platform search
+                        else             load_games_for_platform(g_cur_pid,g_cur_platform);
+                        gsel=0; } }
+                if(k&HidNpadButton_ZL){ if(g_search[0]){ g_search[0]=0; g_searchq[0]=0;
+                    if(g_cur_pid==0) load_search_all();               // was a cross-platform search
+                    else             load_games_for_platform(g_cur_pid,g_cur_platform);
+                    gsel=0; toast("Search cleared"); } }
+                if(k&HidNpadButton_StickR){ if(gsel<g_ngames) launch_game(&g_games[gsel]); }
                 if(k&HidNpadButton_B){ lmode=MODE_PLATFORMS; }
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
@@ -2595,6 +2830,19 @@ int main(int argc, char**argv){
             { int s=consume_drag(42); if(s){ dsel-=s; if(dsel<0)dsel=0; else if(dsel>g_ndlf-1)dsel=g_ndlf-1; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(dsel<g_ndlf-1)dsel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(dsel>0)dsel--; }
+            if(k&HidNpadButton_Y){ clear_queue(); toast("Queue cleared"); }
+            static double g_delfile_until=0;
+            if(k&HidNpadButton_Minus && dsel>=0 && dsel<g_ndlf){
+                if(now_sec()<g_delfile_until){
+                    char p[192]; snprintf(p,sizeof(p),"%s/%s",g_dl_base,g_dlf[dsel]);
+                    if(remove(p)==0){
+                        for(int i=dsel;i<g_ndlf-1;i++){ copy_field(g_dlf[i],sizeof(g_dlf[i]),g_dlf[i+1]); g_dlfsz[i]=g_dlfsz[i+1]; }
+                        g_ndlf--; if(dsel>0)dsel--;
+                        refresh_installed(); toast("Deleted");
+                    } else toast("Delete failed");
+                    g_delfile_until=0;
+                } else { g_delfile_until=now_sec()+3.0; toast("Press - again to delete"); }
+            }
             draw_downloads(dsel);
         } else if(g_fb.active){             // ---------- Folder / file browser (from Settings) ----------
             { int rows=g_fb.n+(fb_is_root(g_fb.path)?0:1);
@@ -2604,6 +2852,8 @@ int main(int argc, char**argv){
             if(g_fb.active) draw_fb();
             else if(g_subscreen==SUB_RA) draw_ra_settings(rasel);
             else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel);
+            else if(g_subscreen==SUB_MISS) draw_miss(ssel);
+            else if(g_subscreen==SUB_MISSG) draw_missg(gsel);
             else if(g_subscreen==SUB_SERVER) draw_server_settings(svsel);
             else draw_settings(ssel);
         } else if(g_cp.active){            // ---------- Settings > console picker ----------
@@ -2613,6 +2863,8 @@ int main(int argc, char**argv){
             if(g_cp.active) draw_cpick();
             else if(g_subscreen==SUB_RA) draw_ra_settings(rasel);
             else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel);
+            else if(g_subscreen==SUB_MISS) draw_miss(ssel);
+            else if(g_subscreen==SUB_MISSG) draw_missg(gsel);
             else draw_settings(ssel);
         } else if(g_subscreen==SUB_EMU){   // ---------- Settings > Emulator settings list ----------
             int n=nemu(), rows=n+1;        // emulators + the "Add a new emulator" row
@@ -2668,6 +2920,38 @@ int main(int argc, char**argv){
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_cp.active) draw_cpick(); else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel); else draw_emu_list(emusel);
+        } else if(g_subscreen==SUB_MISS){   // ---------- Settings > missing downloads ----------
+            int nrows=g_nmiss+1;
+            { int th=list_row_hit(96,58,0,nrows); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<nrows-1)ssel++; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(ssel>0)ssel--; }
+            if(ssel>nrows-1)ssel=nrows-1; if(ssel<0)ssel=0;
+            if(k&HidNpadButton_A){
+                if(ssel==g_nmiss){ queue_missing();
+                    char m[96]; snprintf(m,sizeof(m),"Queued %d game(s)",g_miss_total);
+                    copy_field(g_result,sizeof(g_result),m); toast(m); }
+                else { load_missing_games(g_miss[ssel].pid); g_subscreen=SUB_MISSG; gsel=0; g_missg_scroll=0; g_result[0]=0; }
+            }
+            if(k&HidNpadButton_Y && ssel<g_nmiss){ queue_missing_pid(g_miss[ssel].pid);
+                copy_field(g_result,sizeof(g_result),"Queued - see the Downloads tab");
+                toast("Queued this system"); }
+            if(k&HidNpadButton_B){ g_subscreen=SUB_MAIN; g_result[0]=0; }
+            draw_miss(ssel);
+        } else if(g_subscreen==SUB_MISSG){   // ---------- Settings > missing games, one system ----------
+            int nrows=g_nmg+1;
+            { int th=list_row_hit(96,58,g_missg_scroll,nrows); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel<nrows-1)gsel++; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel>0)gsel--; }
+            if(gsel>nrows-1)gsel=nrows-1; if(gsel<0)gsel=0;
+            if(k&HidNpadButton_A){
+                if(gsel==g_nmg){ for(int i=0;i<g_nmg;i++) enqueue_q(g_mg[i].id,g_mg[i].name,g_mg[i].slug);
+                    char m[96]; snprintf(m,sizeof(m),"Queued %d game(s)",g_nmg);
+                    copy_field(g_result,sizeof(g_result),m); toast(m); }
+                else { char m[160]; snprintf(m,sizeof(m),"Queued %s",g_mg[gsel].name);
+                       enqueue_q(g_mg[gsel].id,g_mg[gsel].name,g_mg[gsel].slug); toast(m); }
+            }
+            if(k&HidNpadButton_B){ g_subscreen=SUB_MISS; g_result[0]=0; }
+            draw_missg(gsel);
         } else if(g_subscreen==SUB_SERVER){   // ---------- Settings > Server setup ----------
             { int th=list_row_hit(96,64,0,NSVSET); if(th>=0){ svsel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(svsel<NSVSET-1)svsel++; }
@@ -2688,6 +2972,7 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_B){ g_subscreen=SUB_MAIN; g_result[0]=0; }
             if(g_subscreen==SUB_SERVER) draw_server_settings(svsel); else draw_settings(ssel);
         } else {                           // ---------- Settings (main) ----------
+            if(ssel>NSET-1)ssel=NSET-1; if(ssel<0)ssel=0;   // ssel is shared with the missing-downloads screens
             { int th=list_row_hit(96,64,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<NSET-1)ssel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(ssel>0)ssel--; }
@@ -2702,6 +2987,7 @@ int main(int argc, char**argv){
                 else if(ssel==S_UPDATE){ if(g_upd_state==2) do_update();
                     else { copy_field(g_result,sizeof(g_result),"Checking GitHub for updates..."); draw_settings(ssel); check_update(); } }
                 else if(ssel==S_CHANGELOG){ g_changelog=1; g_cl_scroll=0; g_cl_first=0; }
+                else if(ssel==S_MISSING){ scan_missing(); g_miss_scanned=1; g_subscreen=SUB_MISS; ssel=0; g_result[0]=0; }
             }
             draw_settings(ssel);
         }
