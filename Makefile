@@ -50,7 +50,10 @@ LIBS	:= -lcurl -lz -lmbedtls -lmbedx509 -lmbedcrypto -lEGL -lnx -lm
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:= $(PORTLIBS) $(LIBNX)
+# $(PORTLIBS) is the Ounce/Switch2 portlibs tree; the switch-curl / switch-mbedtls /
+# switch-zlib packages that the HTTPS updater needs install into portlibs/switch, so
+# add that explicitly in case PORTLIBS points elsewhere (a missing dir is harmless).
+LIBDIRS	:= $(PORTLIBS) $(DEVKITPRO)/portlibs/switch $(LIBNX)
 
 
 #---------------------------------------------------------------------------------
