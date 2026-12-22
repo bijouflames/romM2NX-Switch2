@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.0**.
+> **Status:** stable — **v1.02**.
 
 ---
 
@@ -25,7 +25,8 @@ Please don't use it, or open issues/requests, for piracy. This project won't add
 - **Launch into your emulators** — *Open in emulator* routes each game to the right emulator based on which **assigned consoles** you've given it (see below).
 - **Add your own emulators** — a fresh install comes with RetroArch; add any other homebrew emulator yourself (Dolphin, PPSSPP, SW2PS2, a Switch `.nup` launcher, etc.) through *Settings → Emulator settings → Add a new emulator*. Each gets its own launch path, folders, and assigned consoles.
 - **Automatic file routing** — when an emulator has a Games/ISO folder set, downloads for its assigned consoles are moved there automatically (e.g. PSP ISOs into PPSSPP's folder) so the emulator can see them.
-- **Built-in updater** — *Settings → Check for updates* pulls the latest release from GitHub and installs it in place; restart to apply. No more plugging the console in to move files by hand.
+- **Built-in updater** — *Settings → Check for updates* downloads the latest `.nro` from GitHub with a progress window and prompts you to restart into it. No more plugging the console in to move files by hand. An opt-in **beta channel** (in *Server setup*) pulls pre-release builds for testing.
+- **Guided first-run setup** — on first launch romM2NX asks for your server address, checks it's reachable, then your username and password; it's remembered afterward. *Clear saved login* in *Server setup* brings the setup screen back.
 - **Quality of life** — theme colors, touch + L/R tab navigation (works inside every sub-menu), hold-to-repeat on the d-pad/stick, smooth scrolling for long lists, hover tooltips on settings, SD caching of cover art, a safe-guarded delete button, and a first-boot changelog (full history under *Settings → Change logs*).
 
 ## ⚙️ Important: assign consoles, or nothing launches
@@ -56,16 +57,19 @@ After this first manual copy, you can update from inside the app: *Settings → 
 
 ## First-time setup
 
-1. Open the **Settings** tab.
-2. Set **Server address** (`host:port`), **Username**, and **Password** for your RomM server.
-3. Open **Emulator settings**. RetroArch is there by default — set its `.nro` and assign its consoles. Use **Add a new emulator** for anything else, then set each one's `.nro`, Games/ISO folder, and **assigned consoles** (see the section above — this step is required).
-4. Head to the **Library** tab and start downloading.
+On the **first launch**, romM2NX walks you through it: enter your RomM **server address** (`host:port`), it checks the server is reachable, then asks for your **username** and **password**. After that it remembers everything and goes straight to your library.
 
-Your settings are saved to `sdmc:/switch/romm/config.ini` and persist across updates.
+Then finish emulator setup:
+
+1. Open **Settings → Emulator settings**. RetroArch is there by default — set its `.nro` and assign its consoles. Use **Add a new emulator** for anything else, then set each one's `.nro`, Games/ISO folder, and **assigned consoles** (see the section above — this step is required).
+2. Head to the **Library** tab and start downloading.
+
+Everything server/login related lives under **Settings → Server setup**, including a **Test server connection** button, the **download folder**, the **beta updates** toggle, and **Clear saved login** (which brings the first-run setup screen back on the next launch). Your settings are saved to `sdmc:/switch/romm/config.ini` and persist across updates.
 
 ## Updating
 
 - **In-app:** *Settings → Check for updates*. romM2NX checks this repo's latest release; if a newer `.nro` is attached it downloads it with a progress window and then prompts you to restart straight into the new version — no manual file copying.
+- **Beta channel:** turn on **Beta updates** under *Settings → Server setup* to also receive **pre-release** builds. Stable users never see pre-releases, so this is the safe way to test early builds. The *Check for updates* row shows when you're on the beta channel.
 - **Manual:** download `romM2NX.nro` from the [latest release](../../releases/latest) and overwrite the one on your SD card.
 
 ## Build it yourself

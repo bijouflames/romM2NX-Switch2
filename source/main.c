@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.01"
+#define ROMM_VER "1.02"
 #define DIM_R 0.55f
 #define DIM_G 0.58f
 #define DIM_B 0.66f
@@ -87,6 +87,8 @@ static const char* THEME_NAMES[NTHEMES] = {"Purple","Blue","Red","Green","Orange
 static float g_acc[3] = {0.47f,0.40f,0.92f};
 static float g_on[3]  = {1.0f,1.0f,1.0f};   // text color that stays legible on top of the accent
 static int   g_theme = 0;
+static int   g_beta  = 0;             // update channel: 0 = stable releases only, 1 = include pre-releases
+static char  g_conn_result[96] = ""; // last "Test server connection" outcome
 static char  g_dl_base[256] = DL_DIR;
 static char  g_ra_dir[256]  = "sdmc:/retroarch/playlists";  // where RetroArch keeps its .lpl playlists
 static char  g_sav_dir[256] = "sdmc:/retroarch/saves";      // where RetroArch writes .srm battery saves
@@ -112,13 +114,14 @@ static int   g_tab = 0;   // 0 Library, 1 Downloads, 2 Settings
 static int   g_launch = 0;                                  // set when a game should launch via RetroArch on exit
 // --- self-update (from the GitHub release) ---
 #define GH_LATEST "https://api.github.com/repos/porkchopkilla/romM2NX-Switch2/releases/latest"
+#define GH_LIST   "https://api.github.com/repos/porkchopkilla/romM2NX-Switch2/releases?per_page=10"  // beta: includes pre-releases
 static char  g_self_nro[512] = "";    // path this .nro was launched from (argv[0]); the self-update target
 static char  g_upd_tag[32]   = "";    // newest release tag (e.g. v1.1)
 static char  g_upd_url[512]  = "";    // download URL of that release's .nro asset
 static char  g_upd_tmp[600]  = "";    // temp path the new .nro downloads to, before the swap
 static double g_upd_now=0, g_upd_total=0;   // bytes for the download progress window
 static int   g_upd_state     = 0;     // 0 idle, 1 up-to-date, 2 available, 3 error, 4 downloading, 5 done, 6 downloaded-ready-to-restart
-enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST };       // Settings sub-screens (SUB_EMU = emulator list, SUB_CUST = one custom emulator)
+enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST, SUB_SERVER };   // Settings sub-screens (SUB_SERVER = server/login/downloads/updates)
 static int   g_subscreen = SUB_MAIN;
 // Touchscreen. A quick press+release (no drag) is a tap; a drag scrolls. Last-frame
 // scroll offsets are shared with the draw code so taps hit what's actually on screen.
@@ -268,9 +271,9 @@ static void apply_theme(void){ if(g_theme<0||g_theme>=NTHEMES)g_theme=0; g_acc[0
 }
 static void save_config(void){ FILE*f=fopen(CONFIG_PATH,"w"); if(!f)return;
     fprintf(f,"host=%s\nport=%s\nuser=%s\npass=%s\ndlbase=%s\nraplaylists=%s\nsavesdir=%s\nstatesdir=%s\nranro=%s\n"
-              "raconsoles=%s\nraexts=%s\nseenver=%s\ntheme=%d\nncust=%d\n",
+              "raconsoles=%s\nraexts=%s\nseenver=%s\ntheme=%d\nbeta=%d\nncust=%d\n",
             g_host,g_port,g_user,g_pass,g_dl_base,g_ra_dir,g_sav_dir,g_sta_dir,g_ranro,
-            g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_ncust);
+            g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_beta,g_ncust);
     for(int i=0;i<g_ncust;i++){ CustEmu*c=&g_cust[i];
         fprintf(f,"cust%d_name=%s\ncust%d_nro=%s\ncust%d_games=%s\ncust%d_sav=%s\ncust%d_sta=%s\n"
                   "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\n",
@@ -295,6 +298,7 @@ static void load_config(void){
         else if(!strcmp(k,"raexts")){ copy_field(g_ra_exts,sizeof(g_ra_exts),v); }
         else if(!strcmp(k,"seenver")){ copy_field(g_seenver,sizeof(g_seenver),v); }
         else if(!strcmp(k,"theme"))g_theme=atoi(v);
+        else if(!strcmp(k,"beta"))g_beta=atoi(v)?1:0;
         else if(!strcmp(k,"ncust")){ int n=atoi(v); if(n>g_ncust && n<=MAX_CUST)g_ncust=n; newfmt=1; }
         else if(!strncmp(k,"cust",4) && k[4]>='0' && k[4]<='9'){     // cust<N>_<field>=value
             int idx=atoi(k+4); const char*us=strchr(k+4,'_');
@@ -481,6 +485,17 @@ static int parse_append(const char*body){
 }
 static int parse_games(const char*body){ reset_games(); return parse_append(body); }
 static void make_auth(char*auth,int size){ char c[132]; snprintf(c,sizeof(c),"%s:%s",g_user,g_pass); char b[256]; base64_encode(c,b,sizeof(b)); snprintf(auth,size,"Authorization: Basic %s\r\n",b); }
+// Ping the RomM server (/api/heartbeat is public). Returns 1 if reachable with HTTP 200.
+// Fills g_conn_result with a human-readable outcome either way.
+static int test_connection(void){
+    if(g_host[0]==0){ copy_field(g_conn_result,sizeof(g_conn_result),"Set a server address first"); return 0; }
+    char auth[320]; make_auth(auth,sizeof(auth));
+    int got=http_get(g_host,g_port,"/api/heartbeat",auth,g_resp,sizeof(g_resp));
+    if(got<=0){ snprintf(g_conn_result,sizeof(g_conn_result),"Can't reach %s:%s - check the address and Wi-Fi",g_host,g_port[0]?g_port:"-"); return 0; }
+    if(status_is_200(g_resp)){ snprintf(g_conn_result,sizeof(g_conn_result),"Connected to %s:%s",g_host,g_port); return 1; }
+    snprintf(g_conn_result,sizeof(g_conn_result),"Reached %s:%s, but it didn't answer OK (check port/login)",g_host,g_port);
+    return 0;
+}
 static int load_games(void){
     if(g_host[0]==0){logline("Set server first"); return -1;}
     if(g_user[0]==0){ if(!ask("RomM username",0,g_user,sizeof(g_user)))return -1; if(!ask("RomM password",1,g_pass,sizeof(g_pass))){g_user[0]=0;return -1;} }
@@ -1141,7 +1156,10 @@ static void draw_downloads(int sel){
 // folder/file browser targets (NRO targets pick a file; the rest pick a folder)
 enum { FB_DLDIR, FB_RA_PLAYLIST, FB_RA_SAVES, FB_RA_STATES, FB_RA_NRO,
        FB_CUST_NRO, FB_CUST_GAMES, FB_CUST_SAVES, FB_CUST_STATES };   // custom-emulator targets use g_fb.emu
-enum { S_SERVER, S_USER, S_PASS, S_DLDIR, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, S_CLEAR, NSET };
+// Main Settings screen (server/login/downloads moved into the Server setup submenu below).
+enum { S_SERVERSETUP, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
+// Server setup submenu rows.
+enum { SV_SERVER, SV_USER, SV_PASS, SV_TEST, SV_DLDIR, SV_BETA, SV_CLEAR, NSVSET };
 enum { R_NRO, R_PLAYLIST, R_SAVES, R_STATES, R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
 enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, NPSET }; // custom-emulator config rows
 
@@ -1183,11 +1201,18 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.02\n"
+"- New Server setup menu gathers the server address, login, download folder,\n"
+"  a Test server connection button, and the update channel in one place.\n"
+"- Beta channel: opt in under Server setup to receive pre-release builds. The\n"
+"  Check for updates row shows when you're on beta.\n"
+"- First-run setup: on first launch romM2NX asks for your server (and checks it\n"
+"  is reachable), then your username and password. Clear saved login brings it back.\n"
+"~~~\n"
 "1.01\n"
 "- Updates now show a download progress window, then prompt you to restart\n"
 "  straight into the new version - no more manual file copying.\n"
 "- Roomier Settings layout: each item's subtext no longer crowds its label.\n"
-"~~~\n"
 "1.0\n"
 "- First stable release.\n"
 "- Built-in updater: Settings > Check for updates pulls the latest GitHub\n"
@@ -1268,34 +1293,28 @@ static void changelog_dismiss(void){
 }
 static void draw_settings(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Settings");
-    const char* labels[NSET]={"Server address","Username","Password","Download folder",
-        "Theme color","Emulator settings","Check for updates","Change logs","Clear saved login"};
+    const char* labels[NSET]={"Server setup","Theme color","Emulator settings","Check for updates","Change logs"};
     char vals[NSET][256];
-    snprintf(vals[S_SERVER],256,"%s:%s",g_host[0]?g_host:"(not set)",g_port[0]?g_port:"-");
-    snprintf(vals[S_USER],256,"%s",g_user[0]?g_user:"(not set)");
-    snprintf(vals[S_PASS],256,"%s",g_pass[0]?"(set)":"(none)");
-    snprintf(vals[S_DLDIR],256,"%s   (A to browse)",g_dl_base);
+    snprintf(vals[S_SERVERSETUP],256,"server, login, downloads, update channel   (A to open)");
     snprintf(vals[S_THEME],256,"%s   (Left/Right to change)",THEME_NAMES[g_theme]);
     { char el[256]; int o=snprintf(el,sizeof(el),"RetroArch");
       for(int i=0;i<g_ncust && o<200;i++) o+=snprintf(el+o,sizeof(el)-o,", %s",g_cust[i].name);
       snprintf(vals[S_EMU],256,"%s   (A to open)",el); }
-    snprintf(vals[S_UPDATE],256,"%s", g_upd_state==2 ? "update available   (A to download)"
-                                     : g_upd_state==4 ? "downloading..."
-                                     : g_upd_state==6 ? "downloaded   (A to restart)"
-                                     : g_upd_state==5 ? "updated - restart romM2NX"
-                                     : "current: v" ROMM_VER "   (A to check)");
+    { const char*st = g_upd_state==2 ? "update available   (A to download)"
+                    : g_upd_state==4 ? "downloading..."
+                    : g_upd_state==6 ? "downloaded   (A to restart)"
+                    : g_upd_state==5 ? "updated - restart romM2NX"
+                    : "current: v" ROMM_VER "   (A to check)";
+      if(g_beta) snprintf(vals[S_UPDATE],256,"BETA channel  -  %s",st);
+      else       snprintf(vals[S_UPDATE],256,"%s",st); }
     snprintf(vals[S_CHANGELOG],256,"what's new this version   (A to view)");
-    snprintf(vals[S_CLEAR],256,"press A");
     static const char* descs[NSET]={
-        "Address and port of your RomM server, e.g. 192.168.1.50:9024.",
-        "The username you sign into RomM with.",
-        "Password for your RomM account. Stored locally on the SD card.",
-        "Folder on the SD card where downloaded games are saved, sorted by system.",
+        "Server address, login, download folder, connection test, and update channel.",
         "Accent color used throughout the app. Press Left/Right to change it.",
         "Per-emulator setup: launch paths, folders, and which systems each one runs.",
         "Check GitHub for a newer release and install it in place, then restart.",
-        "See what changed in this and past versions of romM2NX.",
-        "Forget the saved server address and login on this console."};
+        "See what changed in this and past versions of romM2NX."};
+    static const char* descs_beta = "You're on the BETA channel - updates include pre-release builds. Change it in Server setup.";
     float y=96, rh=64;
     for(int i=0;i<NSET;i++){
         float ry=settings_row(i,sel,y,rh,labels[i],vals[i]);
@@ -1306,11 +1325,38 @@ static void draw_settings(int sel){
                 rect(x,sy,sw,sw,THEMES[t][0],THEMES[t][1],THEMES[t][2],1.0f); }
         }
     }
-    hover_tip(sel, (sel>=0&&sel<NSET)?descs[sel]:"");
-    // footer with the app version in the bottom-left corner
+    hover_tip(sel, sel==S_UPDATE&&g_beta ? descs_beta : (sel>=0&&sel<NSET)?descs[sel]:"");
+    // footer with the app version in the bottom-left corner (and the channel when on beta)
     rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
-    text(&g_font,16,g_h-18,"v" ROMM_VER,120,DIM_R,DIM_G,DIM_B,1.0f);
-    text(&g_font,120,g_h-18,"L/R switch tab   Up/Down select   A edit   + exit",g_w-160,DIM_R,DIM_G,DIM_B,1.0f);
+    text(&g_font,16,g_h-18, g_beta? "v" ROMM_VER " (beta)" : "v" ROMM_VER,160,DIM_R,DIM_G,DIM_B,1.0f);
+    text(&g_font,170,g_h-18,"L/R switch tab   Up/Down select   A edit   + exit",g_w-210,DIM_R,DIM_G,DIM_B,1.0f);
+    frame_end();
+}
+// Settings > Server setup: server address, login, connection test, downloads, update channel.
+static void draw_server_settings(int sel){
+    frame_begin(); topbar(g_result[0]?g_result:"Server setup");
+    const char* labels[NSVSET]={"Server address","Username","Password","Test server connection",
+        "Download folder","Beta updates","Clear saved login"};
+    char vals[NSVSET][256];
+    snprintf(vals[SV_SERVER],256,"%s:%s",g_host[0]?g_host:"(not set)",g_port[0]?g_port:"-");
+    snprintf(vals[SV_USER],256,"%s",g_user[0]?g_user:"(not set)");
+    snprintf(vals[SV_PASS],256,"%s",g_pass[0]?"(set)":"(none)");
+    snprintf(vals[SV_TEST],256,"%s",g_conn_result[0]?g_conn_result:"press A to check your server");
+    snprintf(vals[SV_DLDIR],256,"%s   (A to browse)",g_dl_base);
+    snprintf(vals[SV_BETA],256,"%s   (A to toggle)",g_beta?"On  -  includes pre-release builds":"Off  -  stable releases only");
+    snprintf(vals[SV_CLEAR],256,"press A  (login splash returns on next launch)");
+    static const char* descs[NSVSET]={
+        "Address and port of your RomM server, e.g. 192.168.1.50:9024.",
+        "The username you sign into RomM with.",
+        "Password for your RomM account. Stored locally on the SD card.",
+        "Ping your RomM server to confirm the address and login work.",
+        "Folder on the SD card where downloaded games are saved, sorted by system.",
+        "Beta updates receive pre-release builds from GitHub. Leave off for stable only.",
+        "Forget the saved login. The first-time setup screen returns on the next launch."};
+    float y=96, rh=64;
+    for(int i=0;i<NSVSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
+    hover_tip(500+sel, (sel>=0&&sel<NSVSET)?descs[sel]:"");
+    footer("Up/Down select   A edit   B back   L/R tabs");
     frame_end();
 }
 // Settings > Emulator settings: RetroArch, then each custom emulator, then "Add a new emulator".
@@ -1984,30 +2030,36 @@ static int https_to_file(const char*url,const char*path,int progress){
     if(code && code!=200 && code!=206){ logline("https %s: HTTP %ld",url,code); return 0; }
     return 1;
 }
-// Ask GitHub for the latest release; fill g_upd_tag / g_upd_url and set g_upd_state.
+// Ask GitHub for the newest release; fill g_upd_tag / g_upd_url and set g_upd_state.
+// Stable channel uses /releases/latest (GitHub skips pre-releases there). Beta channel pulls
+// the full /releases list and takes the newest entry, so pre-releases are included.
 static void check_update(void){
     char jp[256]; snprintf(jp,sizeof(jp),"%s/update.json",BASE_DIR);
-    if(!https_to_file(GH_LATEST,jp,0)){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no network or GitHub unreachable"); return; }
+    if(!https_to_file(g_beta?GH_LIST:GH_LATEST,jp,0)){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no network or GitHub unreachable"); return; }
     long len=0; char*body=NULL; FILE*f=fopen(jp,"rb");
     if(f){ fseek(f,0,SEEK_END); len=ftell(f); fseek(f,0,SEEK_SET); if(len>0&&len<2000000){ body=malloc(len+1); if(body){ if(fread(body,1,len,f)!=(size_t)len){ free(body); body=NULL; } else body[len]=0; } } fclose(f); }
     if(!body){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - couldn't read response"); return; }
     cJSON*root=cJSON_Parse(body); free(body);
     if(!root){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - bad response"); return; }
-    cJSON*jt=cJSON_GetObjectItem(root,"tag_name");
+    // Beta: the response is an array of releases (newest first) - use the first entry.
+    cJSON*rel = cJSON_IsArray(root) ? cJSON_GetArrayItem(root,0) : root;
+    if(!rel){ g_upd_state=3; copy_field(g_result,sizeof(g_result),g_beta?"No beta releases published yet":"Update check failed - no release found"); cJSON_Delete(root); return; }
+    cJSON*jt=cJSON_GetObjectItem(rel,"tag_name");
     const char*tag=cJSON_IsString(jt)?jt->valuestring:"";
     g_upd_url[0]=0;
-    cJSON*assets=cJSON_GetObjectItem(root,"assets"),*a=NULL;
+    cJSON*assets=cJSON_GetObjectItem(rel,"assets"),*a=NULL;
     if(cJSON_IsArray(assets)) cJSON_ArrayForEach(a,assets){
         cJSON*jn=cJSON_GetObjectItem(a,"name"),*ju=cJSON_GetObjectItem(a,"browser_download_url");
         if(cJSON_IsString(jn)&&cJSON_IsString(ju)){ const char*nm=jn->valuestring; size_t L=strlen(nm);
             if(L>4 && !strcasecmp(nm+L-4,".nro")){ copy_field(g_upd_url,sizeof(g_upd_url),ju->valuestring); } }
     }
     copy_field(g_upd_tag,sizeof(g_upd_tag),tag);
+    const char*ch = g_beta?"beta":"stable";
     const char*t=tag; if(t[0]=='v'||t[0]=='V') t++;      // compare "v1.1" to ROMM_VER "1.1"
     if(!tag[0]){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no release found"); }
-    else if(!strcmp(t,ROMM_VER)){ g_upd_state=1; snprintf(g_result,sizeof(g_result),"Up to date (v%s)",ROMM_VER); }
+    else if(!strcmp(t,ROMM_VER)){ g_upd_state=1; snprintf(g_result,sizeof(g_result),"Up to date (v%s, %s channel)",ROMM_VER,ch); }
     else if(!g_upd_url[0]){ g_upd_state=3; snprintf(g_result,sizeof(g_result),"%s is out, but it has no .nro asset yet",tag); }
-    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s available - press A to download",tag); }
+    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s available (%s) - press A to download",tag,ch); }
     cJSON_Delete(root);
 }
 // Step 1: download the new .nro beside the running one (progress window shown live).
@@ -2332,6 +2384,55 @@ static int detail_hit(void){      // mirrors draw_detail's button grid
     return -1;
 }
 
+// ---- first-run login splash -------------------------------------------------
+static int needs_login(void){ return g_host[0]==0 || g_user[0]==0; }
+// A branded full-screen frame used between the setup keyboard prompts.
+static void splash_frame(const char*line1,const char*line2){
+    frame_begin();
+    rect(0,0,g_w,g_h, BG_R,BG_G,BG_B,1.0f);
+    rect(0,0,g_w,6, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    const char*ttl="romM2NX";
+    text(&g_big, g_w*0.5f-text_w(&g_big,ttl)*0.5f, g_h*0.5f-70, ttl,0, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    if(line1&&line1[0]) text(&g_font, g_w*0.5f-text_w(&g_font,line1)*0.5f, g_h*0.5f-4, line1,g_w-80, TXT_R,TXT_G,TXT_B,1.0f);
+    if(line2&&line2[0]) text(&g_small,g_w*0.5f-text_w(&g_small,line2)*0.5f, g_h*0.5f+34, line2,g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+    frame_end();
+}
+// Show a splash with an A/B choice; returns 1 for A, 0 for B.
+static int splash_prompt(PadState*pad,const char*line1,const char*line2){
+    while(appletMainLoop()){
+        padUpdate(pad); u64 k=padGetButtonsDown(pad);
+        splash_frame(line1,line2);
+        if(k&HidNpadButton_A) return 1;
+        if(k&HidNpadButton_B) return 0;
+    }
+    return 0;
+}
+// First-boot setup: ask for the server address, verify it's reachable, then username + password.
+// Runs only when there's no saved login; "Clear saved login" brings it back on the next launch.
+static void first_login_flow(PadState*pad){
+    for(;;){
+        char e[160]; if(g_host[0])snprintf(e,sizeof(e),"%s:%s",g_host,g_port); else e[0]=0;
+        splash_frame("Welcome. Enter your RomM server address.","for example  192.168.1.100:8080");
+        if(!ask("RomM server address, e.g. 192.168.1.100:8080",0,e,sizeof(e)) || !e[0]){
+            if(g_host[0]) break; else continue;   // a server address is required to continue
+        }
+        copy_field(g_host,sizeof(g_host),e); copy_field(g_port,sizeof(g_port),"8080");
+        char*c=strchr(g_host,':'); if(c){*c=0; copy_field(g_port,sizeof(g_port),c+1);}
+        splash_frame("Checking your server...",NULL);
+        if(!test_connection()){
+            if(splash_prompt(pad, g_conn_result, "A  re-enter address      B  use it anyway")) continue;
+        }
+        break;
+    }
+    { char u[64]=""; copy_field(u,sizeof(u),g_user);
+      splash_frame("Now your RomM username.",NULL);
+      if(ask("RomM username",0,u,sizeof(u))) copy_field(g_user,sizeof(g_user),u); }
+    { char p[64]="";
+      splash_frame("And your RomM password.",NULL);
+      if(ask("RomM password",1,p,sizeof(p))) copy_field(g_pass,sizeof(g_pass),p); }
+    save_config();
+}
+
 int main(int argc, char**argv){
     // Remember the path we were launched from, so the self-updater can replace it.
     if(argc>0 && argv[0]){ const char*p=argv[0]; size_t L=strlen(p);
@@ -2364,8 +2465,9 @@ int main(int argc, char**argv){
     else logline("shared font load failed");
 
     load_config();
+    if(needs_login()) first_login_flow(&pad);   // first boot (or after Clear saved login): guided setup
     if(strcmp(g_seenver,ROMM_VER)!=0){ g_changelog=1; g_cl_first=1; g_cl_scroll=0; }   // first launch of a new version
-    Mode lmode=MODE_PLATFORMS; int psel=0, gsel=0, dsel=0, ssel=0, bsel=0, rasel=0, pssel=0, emusel=0;
+    Mode lmode=MODE_PLATFORMS; int psel=0, gsel=0, dsel=0, ssel=0, bsel=0, rasel=0, pssel=0, emusel=0, svsel=0;
     if(g_host[0]&&g_user[0]&&load_platforms()>0){ g_tab=0; lmode=MODE_PLATFORMS; }
     else g_tab=2;   // no server/login yet -> start on Settings
 
@@ -2502,6 +2604,7 @@ int main(int argc, char**argv){
             if(g_fb.active) draw_fb();
             else if(g_subscreen==SUB_RA) draw_ra_settings(rasel);
             else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel);
+            else if(g_subscreen==SUB_SERVER) draw_server_settings(svsel);
             else draw_settings(ssel);
         } else if(g_cp.active){            // ---------- Settings > console picker ----------
             { int th=list_row_hit(92,46,g_cp_scroll,g_nplat); if(th>=0){ g_cp.sel=th; k|=HidNpadButton_A; g_tap=0; }
@@ -2513,7 +2616,7 @@ int main(int argc, char**argv){
             else draw_settings(ssel);
         } else if(g_subscreen==SUB_EMU){   // ---------- Settings > Emulator settings list ----------
             int n=nemu(), rows=n+1;        // emulators + the "Add a new emulator" row
-            { int th=list_row_hit(96,58,0,rows); if(th>=0){ emusel=th; k|=HidNpadButton_A; g_tap=0; } }
+            { int th=list_row_hit(96,64,0,rows); if(th>=0){ emusel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(emusel<rows-1)emusel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(emusel>0)emusel--; }
             if(emusel>rows-1)emusel=rows-1; if(emusel<0)emusel=0;
@@ -2531,8 +2634,8 @@ int main(int argc, char**argv){
             draw_emu_list(emusel);
         } else if(g_subscreen==SUB_RA){    // ---------- Settings > RetroArch sub-screen ----------
             int ratot=ra_row_count();
-            { int th=list_row_hit(96,58,g_ra_scroll,ratot); if(th>=0){ rasel=th; k|=HidNpadButton_A; g_tap=0; } }
-            { int s=consume_drag(58); if(s){ rasel-=s; if(rasel<0)rasel=0; else if(rasel>ratot-1)rasel=ratot-1; } }
+            { int th=list_row_hit(96,64,g_ra_scroll,ratot); if(th>=0){ rasel=th; k|=HidNpadButton_A; g_tap=0; } }
+            { int s=consume_drag(64); if(s){ rasel-=s; if(rasel<0)rasel=0; else if(rasel>ratot-1)rasel=ratot-1; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(rasel<ratot-1)rasel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(rasel>0)rasel--; }
             if(rasel>ratot-1)rasel=ratot-1; if(rasel<0)rasel=0;   // associated consoles may have changed
@@ -2553,7 +2656,7 @@ int main(int argc, char**argv){
             if(g_subscreen==SUB_RA) draw_ra_settings(rasel); else draw_emu_list(emusel);
         } else if(g_subscreen==SUB_CUST){   // ---------- Settings > one custom emulator ----------
             int e=g_cur_emu;
-            { int th=list_row_hit(96,58,0,NPSET); if(th>=0){ pssel=th; k|=HidNpadButton_A; g_tap=0; } }
+            { int th=list_row_hit(96,64,0,NPSET); if(th>=0){ pssel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(pssel<NPSET-1)pssel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(pssel>0)pssel--; }
             if(k&HidNpadButton_A && e>=1 && e<=g_ncust){
@@ -2565,8 +2668,27 @@ int main(int argc, char**argv){
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_cp.active) draw_cpick(); else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel); else draw_emu_list(emusel);
+        } else if(g_subscreen==SUB_SERVER){   // ---------- Settings > Server setup ----------
+            { int th=list_row_hit(96,64,0,NSVSET); if(th>=0){ svsel=th; k|=HidNpadButton_A; g_tap=0; } }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(svsel<NSVSET-1)svsel++; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(svsel>0)svsel--; }
+            if(svsel>NSVSET-1)svsel=NSVSET-1; if(svsel<0)svsel=0;
+            if(k&HidNpadButton_A){
+                if(svsel==SV_SERVER){ char e[160]; if(g_host[0])snprintf(e,sizeof(e),"%s:%s",g_host,g_port); else e[0]=0;
+                    if(ask("RomM server, e.g. 192.168.1.100:8080",0,e,sizeof(e))){ copy_field(g_host,sizeof(g_host),e); copy_field(g_port,sizeof(g_port),"8080");
+                        char*c=strchr(g_host,':'); if(c){*c=0; copy_field(g_port,sizeof(g_port),c+1);} g_conn_result[0]=0; save_config(); } }
+                else if(svsel==SV_USER){ char e[64]; copy_field(e,sizeof(e),g_user); if(ask("RomM username",0,e,sizeof(e))){ copy_field(g_user,sizeof(g_user),e); save_config(); } }
+                else if(svsel==SV_PASS){ char e[64]=""; if(ask("RomM password",1,e,sizeof(e))){ copy_field(g_pass,sizeof(g_pass),e); save_config(); } }
+                else if(svsel==SV_TEST){ copy_field(g_conn_result,sizeof(g_conn_result),"Testing connection..."); draw_server_settings(svsel); test_connection(); }
+                else if(svsel==SV_DLDIR){ g_result[0]=0; fb_open(FB_DLDIR,g_dl_base); }
+                else if(svsel==SV_BETA){ g_beta=!g_beta; g_upd_state=0; g_result[0]=0; save_config(); }
+                else if(svsel==SV_CLEAR){ g_user[0]=0; g_pass[0]=0; g_conn_result[0]=0; save_config();
+                    snprintf(g_result,sizeof(g_result),"Login cleared - setup returns on next launch"); }
+            }
+            if(k&HidNpadButton_B){ g_subscreen=SUB_MAIN; g_result[0]=0; }
+            if(g_subscreen==SUB_SERVER) draw_server_settings(svsel); else draw_settings(ssel);
         } else {                           // ---------- Settings (main) ----------
-            { int th=list_row_hit(96,58,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
+            { int th=list_row_hit(96,64,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<NSET-1)ssel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(ssel>0)ssel--; }
             if(ssel==S_THEME){
@@ -2574,18 +2696,12 @@ int main(int argc, char**argv){
                 if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ g_theme=(g_theme+NTHEMES-1)%NTHEMES; apply_theme(); save_config(); }
             }
             if(k&HidNpadButton_A){
-                if(ssel==S_SERVER){ char e[160]; if(g_host[0])snprintf(e,sizeof(e),"%s:%s",g_host,g_port); else e[0]=0;
-                    if(ask("RomM server, e.g. 192.168.1.100:8080",0,e,sizeof(e))){ copy_field(g_host,sizeof(g_host),e); copy_field(g_port,sizeof(g_port),"8080");
-                        char*c=strchr(g_host,':'); if(c){*c=0; copy_field(g_port,sizeof(g_port),c+1);} save_config(); } }
-                else if(ssel==S_USER){ char e[64]; copy_field(e,sizeof(e),g_user); if(ask("RomM username",0,e,sizeof(e))){ copy_field(g_user,sizeof(g_user),e); save_config(); } }
-                else if(ssel==S_PASS){ char e[64]=""; if(ask("RomM password",1,e,sizeof(e))){ copy_field(g_pass,sizeof(g_pass),e); save_config(); } }
-                else if(ssel==S_DLDIR){ g_result[0]=0; fb_open(FB_DLDIR,g_dl_base); }
+                if(ssel==S_SERVERSETUP){ g_subscreen=SUB_SERVER; svsel=0; g_result[0]=0; }
                 else if(ssel==S_THEME){ g_theme=(g_theme+1)%NTHEMES; apply_theme(); save_config(); }
                 else if(ssel==S_EMU){ g_subscreen=SUB_EMU; emusel=0; g_result[0]=0; }
                 else if(ssel==S_UPDATE){ if(g_upd_state==2) do_update();
                     else { copy_field(g_result,sizeof(g_result),"Checking GitHub for updates..."); draw_settings(ssel); check_update(); } }
                 else if(ssel==S_CHANGELOG){ g_changelog=1; g_cl_scroll=0; g_cl_first=0; }
-                else if(ssel==S_CLEAR){ g_user[0]=0; g_pass[0]=0; save_config(); }
             }
             draw_settings(ssel);
         }
