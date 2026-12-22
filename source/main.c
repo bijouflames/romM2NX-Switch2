@@ -104,7 +104,7 @@ static char  g_ra_consoles[CONSOLE_CSV]  = "";
 // the user adds them from Settings > Emulator settings > Add a new emulator.
 #define MAX_CUST 16
 typedef struct { char name[32], nro[256], games[256], sav[256], sta[256];
-                 char consoles[CONSOLE_CSV], saveext[16], stateext[16]; } CustEmu;
+                 char consoles[CONSOLE_CSV], saveext[16], stateext[16]; int menu; } CustEmu;
 static CustEmu g_cust[MAX_CUST];
 static int     g_ncust = 0;
 static int     g_cur_emu = 1;        // which custom emulator the config sub-screen is editing
@@ -204,6 +204,7 @@ static const char* emu_sta(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].sta : g
 static const char* emu_playlist(int e){ return (e>=1&&e<=g_ncust)?"" : g_ra_dir; }
 static const char* emu_saveext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].saveext : ".srm"; }
 static const char* emu_stateext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].stateext : ".state"; }
+static int         emu_menu(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].menu : 0; }
 static const char* emu_games(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].games : ""; }
 // The nth comma-separated entry of a CSV set (0-based). 1 on success.
 static int csv_nth(const char*csv,int idx,char*out,int osz){
@@ -273,8 +274,8 @@ static void save_config(void){ FILE*f=fopen(CONFIG_PATH,"w"); if(!f)return;
             g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_ncust);
     for(int i=0;i<g_ncust;i++){ CustEmu*c=&g_cust[i];
         fprintf(f,"cust%d_name=%s\ncust%d_nro=%s\ncust%d_games=%s\ncust%d_sav=%s\ncust%d_sta=%s\n"
-                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\n",
-            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext); }
+                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\ncust%d_menu=%d\n",
+            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext, i,c->menu); }
     fclose(f); }
 static void load_config(void){
     FILE*f=fopen(CONFIG_PATH,"r"); if(!f){apply_theme();return;} char line[320];
@@ -308,6 +309,7 @@ static void load_config(void){
                 else if(!strcmp(fld,"consoles"))copy_field(c->consoles,sizeof(c->consoles),v);
                 else if(!strcmp(fld,"saveext"))copy_field(c->saveext,sizeof(c->saveext),v);
                 else if(!strcmp(fld,"stateext"))copy_field(c->stateext,sizeof(c->stateext),v);
+                else if(!strcmp(fld,"menu"))c->menu=atoi(v);
             }
         }
         // legacy keys (pre-0.10): fold SW2PS2/PPSSPP into custom emulators on first load
@@ -1392,7 +1394,7 @@ static void draw_emu_settings(int emu,int sel){
     char ttl[64]; snprintf(ttl,sizeof(ttl),"%s settings",emu_name(emu));
     topbar(g_result[0]?g_result:ttl);
     char l0[64]; snprintf(l0,sizeof(l0),"%s .nro path",emu_name(emu));
-    const char* labels[NPSET]={l0,"Games / ISO folder","Saves folder","States folder","Associated consoles"};
+    const char* labels[NPSET]={l0,"Games / ISO folder","Saves folder","States folder","Associated consoles","Launch into"};
     const char*en=emu_name(emu);
     char d0[96],d1[96],d2[96],d3[96],d4[96];
     snprintf(d0,sizeof(d0),"Full path to the %s .nro that games launch through. A opens a file browser.",en);
@@ -1400,7 +1402,8 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(d2,sizeof(d2),"Folder where %s stores in-game saves.",en);
     snprintf(d3,sizeof(d3),"Folder where %s stores save states.",en);
     snprintf(d4,sizeof(d4),"Which systems launch through %s. A opens the checklist.",en);
-    const char* descs[NPSET]={d0,d1,d2,d3,d4};
+    char d5[96]; snprintf(d5,sizeof(d5),"Menu = open the emulator with no game loaded. Content = boot straight into the game.");
+    const char* descs[NPSET]={d0,d1,d2,d3,d4,d5};
     char vals[NPSET][256];
     const char*nro=emu_nro(emu),*gm=emu_games(emu),*sv=emu_sav(emu),*st=emu_sta(emu);
     snprintf(vals[P_NRO],256,"%s   (A to browse)",nro[0]?nro:"(not set)");
@@ -1408,6 +1411,7 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(vals[P_SAVES],256,"%s   (A to browse)",sv[0]?sv:"(not set)");
     snprintf(vals[P_STATES],256,"%s   (A to browse)",st[0]?st:"(not set)");
     snprintf(vals[P_CONSOLES],256,"%d assigned   (A to choose)",csv_count(emu_consoles(emu)));
+    snprintf(vals[P_MENU],256,"%s   (A to toggle)",emu_menu(emu)?"Emulator menu":"The game");
     float y=96, rh=64;
     for(int i=0;i<NPSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip((emu==1?200:300)+sel, (sel>=0&&sel<NPSET)?descs[sel]:"");
@@ -1926,11 +1930,53 @@ static void launch_game(const Game*g){
         for(size_t i=0;i<sizeof(cand)/sizeof(cand[0]);i++){ if(!cand[i][0]) continue; struct stat st; if(stat(cand[i],&st)==0){ nro=cand[i]; break; } }
         if(!nro){ toast("RetroArch .nro not found - set it in settings"); return; }
     }
-    // Open the emulator itself (no content arg) and let the user pick the ROM there.
-    // The ROM must still be downloaded first (checked above), so the button stays gated.
-    static char args[700]; snprintf(args,sizeof(args),"\"%s\"",nro);
-    envSetNextLoad(nro,args);
-    logline("opening %s (emu=%s); ROM present at %s",nro,emu_name(emu),rom);
+    // argv[0] = emulator .nro (resources resolve), argv[1] = ROM path.
+    char romarg[700]; copy_field(romarg,sizeof(romarg),rom);
+    int is_ra = (emu==0);
+    if(!is_ra){ const char*e=emu_nro(emu); const char*b=strrchr(e,'/'); b=b?b+1:e;
+                if(!strncasecmp(b,"retroarch",9)) is_ra=1; }
+    if(is_ra && !strncmp(romarg,"sdmc:",5)) { memmove(romarg,romarg+5,strlen(romarg+5)+1); }   // RA's internal content form carries no sdmc: prefix
+    static char args[1500];
+    const char *loadnro = nro;
+    if(emu_menu(emu)) snprintf(args,sizeof(args),"\"%s\"",nro);   // menu-only: no content arg
+    else if(is_ra)
+    {
+       // The "cores" are whole RetroArch NROs with one core statically linked
+       // (frontend_switch_exec, frontend/drivers/platform_switch.c); the
+       // frontend NRO is only a launcher. Chain-load the core itself.
+       static const struct { const char *sys, *core; } rasys[] = {
+          {"gb","gambatte"},{"gbc","gambatte"},{"gba","mgba"},
+          {"genesis","genesis_plus_gx"},{"nes","fceumm"},{"snes","snes9x"},
+          {"n64","mupen64plus_next"},{"nds","melonds"},
+       };
+       char coreslot[160] = "sdmc:/retroarch/cores/gambatte_libretro_libnx.nro";
+       // Each RetroArch entry's games folder is /retroarch/roms/<platform>,
+       // so the ROM's parent folder name is the platform slug.
+       const char *sl = strrchr(romarg,'/');
+       if(sl)
+       {
+          const char *se = sl;
+          while(se>romarg && se[-1]!='/') se--;
+          char sys[24]; size_t n = (size_t)(sl-se);
+          if(n>=sizeof(sys)) n = sizeof(sys)-1;
+          memcpy(sys,se,n); sys[n] = '\0';
+          for(size_t i=0;i<sizeof(rasys)/sizeof(rasys[0]);i++)
+             if(!strcmp(sys,rasys[i].sys))
+             {
+                snprintf(coreslot,sizeof(coreslot),
+                     "sdmc:/retroarch/cores/%s_libretro_libnx.nro",rasys[i].core);
+                break;
+             }
+       }
+       const char *core = coreslot;
+       // argv[0] is skipped by RA (optind=1); argv[1] must be the content.
+       // No leading options: they shift the content slot.
+       snprintf(args,sizeof(args),"\"%s\" \"%s\"",core,romarg);
+       loadnro = core;
+    }
+    else              snprintf(args,sizeof(args),"\"%s\" \"%s\"",nro,romarg);
+    envSetNextLoad(loadnro,args);
+    logline("opening args=%s (emu=%s); ROM present at %s",args,emu_name(emu),rom);
     g_launch=1;   // breaks the main loop; the emulator loads when romM2NX exits
 }
 
@@ -2462,7 +2508,7 @@ int main(int argc, char**argv){
                     if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel-GRID_COLS>=0)gsel-=GRID_COLS; }
                     if(gsel >= g_ngames - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
                 }
-                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=D_DOWNLOAD; g_detail_open_t=now_sec(); }
+                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=(gsel<g_ngames&&g_games[gsel].installed)?D_PLAY:D_DOWNLOAD; g_detail_open_t=now_sec(); }
                 if(k&HidNpadButton_B){ lmode=MODE_PLATFORMS; }
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
@@ -2562,6 +2608,7 @@ int main(int argc, char**argv){
                 else if(pssel==P_SAVES){ g_result[0]=0; fb_open(FB_CUST_SAVES, emu_sav(e)[0]?emu_sav(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_STATES){ g_result[0]=0; fb_open(FB_CUST_STATES, emu_sta(e)[0]?emu_sta(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_CONSOLES){ g_result[0]=0; cpick_open(e); }
+                else if(pssel==P_MENU){ g_cust[e-1].menu^=1; save_config(); g_result[0]=0; }
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_cp.active) draw_cpick(); else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel); else draw_emu_list(emusel);
